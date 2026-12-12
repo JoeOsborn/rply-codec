@@ -51,6 +51,10 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    #[allow(unused)]
+    pub fn counts(&self) -> (usize, usize) {
+        (self.superblock_index.len(), self.block_index.len())
+    }
     pub fn new(block_size: u32, superblock_size: u32) -> Self {
         Self {
             block_size,

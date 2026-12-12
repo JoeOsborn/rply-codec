@@ -49,6 +49,7 @@ struct VideoState {
     emu_time_base: Rational,
     native_pixel_format: bool,
     stride: usize,
+    // TODO: does videostate need a resampler in case a core's framerate changes during play?
 }
 
 impl VideoState {
@@ -94,7 +95,7 @@ impl VideoState {
                 (ffmpeg_next::format::Pixel::RGB555, true, 2)
             }
             retro_rs::libretro::retro_pixel_format::RETRO_PIXEL_FORMAT_XRGB8888 => {
-                (ffmpeg_next::format::Pixel::ZRGB, true, 4)
+                (ffmpeg_next::format::Pixel::ZRGB32, true, 4)
             }
             retro_rs::libretro::retro_pixel_format::RETRO_PIXEL_FORMAT_RGB565 => {
                 (ffmpeg_next::format::Pixel::RGB565, true, 2)
@@ -191,7 +192,7 @@ impl AudioState {
         let mut audio_params = ffmpeg_next::codec::Parameters::new();
         unsafe {
             let aps = audio_params.as_mut_ptr();
-            ffmpeg_next::ffi::av_channel_layout_default(&mut (*aps).ch_layout,2);
+            ffmpeg_next::ffi::av_channel_layout_default(&mut (*aps).ch_layout, 2);
             (*aps).codec_id = out_audio_codec.id().into();
             (*aps).codec_type = ffmpeg_next::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
             (*aps).sample_rate = 48000;
@@ -329,12 +330,13 @@ fn main() {
         std::process::exit(-1);
     }
     // run emu a tick to make sure we have right frame sizes, etc
-    emu.run([retro_rs::Buttons::default(); 2]);
+    emu.run(&[]);
     let (w, h) = emu.framebuffer_size();
     let pixel_format = emu.pixel_format();
     assert!(emu.load(&rply.initial_state));
 
     let mut output = ffmpeg_next::format::output(&outfile).unwrap();
+    // TODO: it may be wrong to assume a constant framerate here
     let emu_video_framerate = emu.get_video_fps().to_i32().unwrap();
     let emu_time_base = Rational::new(1, emu_video_framerate);
     let audio_sample_rate = emu.get_audio_sample_rate().to_i32().unwrap();
@@ -351,12 +353,32 @@ fn main() {
     //     .set_time_base(audio_stream_time_base);
 
     let mut frame = Frame::default();
+    let mut input = vec![];
     while let Ok(()) = rply
         .read_frame(&mut frame)
         .inspect_err(|e| println!("Err: {e}"))
     {
-        let buttons = frame_to_buttons(&frame);
-        emu.run(buttons);
+        use retro_rs::input::{Input, Key};
+        Input::apply_all(
+            &mut input,
+            frame.input_events.iter().map(|ie| {
+                (
+                    u32::from(ie.port),
+                    u32::from(ie.device),
+                    u32::from(ie.idx),
+                    u32::from(ie.id),
+                    ie.val,
+                )
+            }),
+            frame
+                .key_events
+                .iter()
+                .map(|ke| ((ke.down != 0), Key(ke.code), ke.chr, ke.modf)),
+        );
+        if !input.is_empty() {
+            dbg!(&input[0].keyboard);
+        }
+        emu.run(&input);
         video_state.send_frame(&emu, rply.frame_number, &mut output);
         audio_state.send_frames(&emu, &mut output);
         if !frame.checkpoint_bytes.is_empty() {
@@ -370,16 +392,4 @@ fn main() {
     audio_state.drain(&mut output);
     video_state.drain(&mut output);
     output.write_trailer().unwrap();
-}
-
-fn frame_to_buttons(frame: &Frame) -> [retro_rs::Buttons; 2] {
-    use retro_rs::Buttons;
-    let mut buttons = [0_i16; 2];
-    for inp in &frame.input_events {
-        let port = usize::from(inp.port);
-        if port < buttons.len() && inp.device == 1 {
-            buttons[port] |= inp.val;
-        }
-    }
-    [Buttons::from(buttons[0]), Buttons::from(buttons[1])]
 }

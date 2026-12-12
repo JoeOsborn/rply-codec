@@ -1,4 +1,3 @@
-use nohash_hasher::NoHashHasher;
 use smallvec::{SmallVec, smallvec};
 use std::{collections::HashMap, hash::BuildHasherDefault};
 use xxhash_rust::xxh3::xxh3_64 as xxh;
@@ -8,10 +7,28 @@ use xxhash_rust::xxh3::xxh3_64 as xxh;
 //     index:u32, // Lowest index added on this frame
 // }
 
+/* Borrowed from tmmcguire/hashers */
+#[derive(Default)]
+pub struct PassThroughHasher(u64);
+
+impl std::hash::Hasher for PassThroughHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes.iter() {
+            self.0 = self.0.wrapping_shl(8) + (*byte as u64);
+        }
+    }
+}
+/* end */
+
 pub(crate) struct BlockIndex<
     T: bytemuck::Zeroable + bytemuck::AnyBitPattern + bytemuck::NoUninit + PartialEq,
 > {
-    index: HashMap<u64, SmallVec<[u32; 4]>, BuildHasherDefault<NoHashHasher<u64>>>,
+    index: HashMap<u64, SmallVec<[u32; 4]>, BuildHasherDefault<PassThroughHasher>>,
     objects: Vec<Box<[T]>>,
     hashes: Vec<u64>,
     //additions: Vec<Addition>,
@@ -102,7 +119,6 @@ impl<T: bytemuck::Zeroable + bytemuck::AnyBitPattern + bytemuck::NoUninit + Part
         self.hashes.truncate(1);
         self.index.insert(self.hashes[0], smallvec![0]);
     }
-    #[expect(unused)]
     pub fn len(&self) -> usize {
         self.objects.len()
     }

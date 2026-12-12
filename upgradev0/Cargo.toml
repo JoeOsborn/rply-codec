@@ -5,4 +5,4 @@ edition = "2024"
 
 [dependencies]
 rply-codec = { path = "../codec" }
-retro-rs = "0.6"
+retro-rs.workspace = true

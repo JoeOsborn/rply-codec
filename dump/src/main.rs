@@ -9,6 +9,7 @@ fn main() {
     let header = &rply.header;
     println!("{header:?}");
     let mut frame = Frame::default();
+    let mut kb = retro_rs::input::Keyboard::default();
     while let Ok(()) = rply
         .read_frame(&mut frame)
         .inspect_err(|e| println!("Err: {e}"))
@@ -22,6 +23,12 @@ fn main() {
             },
             rply.frame_number,
             frame.inputs(),
+        );
+        kb.apply_events(
+            frame
+                .key_events
+                .iter()
+                .map(|ke| (ke.down != 0, retro_rs::input::Key(ke.code), ke.chr, ke.modf)),
         );
         if Some(rply.frame_number) == rply.header.frame_count() {
             println!("Done!");

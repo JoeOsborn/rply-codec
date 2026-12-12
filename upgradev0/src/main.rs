@@ -50,9 +50,10 @@ fn main() {
             val
         })
     };
+    let mut last_kb = retro_rs::input::Keyboard::default();
     loop {
         frame.borrow_mut().clear();
-        emu.run_with_button_callback(cb.clone());
+        emu.run_with_input_callback(cb.clone(), Some(&last_kb));
         match rply.borrow_mut().read_key_events(&mut frame.borrow_mut()) {
             Ok(()) => {}
             Err(ReplayError::IO(e)) => {
@@ -63,6 +64,13 @@ fn main() {
             }
             Err(e) => panic!("{e}"),
         }
+        last_kb.apply_events(
+            frame
+                .borrow()
+                .key_events
+                .iter()
+                .map(|ke| (ke.down != 0, retro_rs::input::Key(ke.code), ke.chr, ke.modf)),
+        );
         rply.borrow_mut()
             .read_end_of_frame(&mut frame.borrow_mut())
             .unwrap();

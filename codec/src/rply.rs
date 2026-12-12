@@ -156,6 +156,8 @@ pub enum ReplayError {
     Compression(InvalidDeterminant),
     #[error("Unsupported encoding scheme {0}")]
     Encoding(InvalidDeterminant),
+    #[error("Inconsistent sizes when decoding checkpoint uc_ue {0} ; uc_e {1} ; c_e {2}")]
+    CheckpointInvalidSizes(usize, usize, usize),
     #[error("I/O Error")]
     IO(#[from] std::io::Error),
     #[error("Too many frames to {0} fit framecount header")]
@@ -180,6 +182,7 @@ pub struct ReplayDecoder<R: std::io::BufRead> {
     rply: R,
     pub header: Header,
     pub initial_state: Vec<u8>,
+    compressed_checkpoint: Vec<u8>,
     pub frame_number: u64,
     ss_state: statestream::Ctx,
 }
@@ -217,6 +220,7 @@ impl<R: std::io::BufRead> ReplayDecoder<R> {
             return Ok(ReplayDecoder {
                 header: Header::V0V1(base),
                 rply,
+                compressed_checkpoint: vec![],
                 initial_state,
                 frame_number: 0,
                 ss_state: statestream::Ctx::new(1, 1),
@@ -233,6 +237,7 @@ impl<R: std::io::BufRead> ReplayDecoder<R> {
         let mut replay = ReplayDecoder {
             rply,
             initial_state,
+            compressed_checkpoint: vec![],
             header: Header::V2(HeaderV2 {
                 base,
                 frame_count,
@@ -266,7 +271,7 @@ impl<R: std::io::BufRead> ReplayDecoder<R> {
             down, padding, mod_x2, code_x4, char_x4
              */
             let down = rply.read_u8()?;
-            let _ = rply.read_u8()?; // padding
+            let _pad = rply.read_u8()?; // padding
             let modf = rply.read_u16::<LittleEndian>()?;
             let code = rply.read_u32::<LittleEndian>()?;
             let chr = rply.read_u32::<LittleEndian>()?;
@@ -393,18 +398,31 @@ impl<R: std::io::BufRead> ReplayDecoder<R> {
         // read a 4 byte uncompressed unencoded size
         let uc_ue_size = rply.read_u32::<LittleEndian>()? as usize;
         // read a 4 byte uncompressed encoded size
-        #[expect(unused)]
         let uc_enc_size = rply.read_u32::<LittleEndian>()? as usize;
         // read a 4 byte compressed encoded size
-        #[expect(unused)]
         let comp_enc_size = rply.read_u32::<LittleEndian>()? as usize;
         checkpoint_bytes.resize(uc_ue_size, 0);
+        self.compressed_checkpoint.resize(comp_enc_size, 0);
         // maybe decompress
         match (compression, encoding) {
             (Compression::None, Encoding::Raw) => {
+                if uc_ue_size != uc_enc_size || uc_ue_size != comp_enc_size {
+                    return Err(ReplayError::CheckpointInvalidSizes(
+                        uc_ue_size,
+                        uc_enc_size,
+                        comp_enc_size,
+                    ));
+                }
                 rply.read_exact(checkpoint_bytes.as_mut_slice())?;
             }
             (Compression::None, Encoding::Statestream) => {
+                if uc_enc_size != comp_enc_size {
+                    return Err(ReplayError::CheckpointInvalidSizes(
+                        uc_ue_size,
+                        uc_enc_size,
+                        comp_enc_size,
+                    ));
+                }
                 let mut ss_decoder =
                     statestream::Decoder::new(rply, &mut self.ss_state, uc_ue_size);
                 std::io::copy(
@@ -414,7 +432,16 @@ impl<R: std::io::BufRead> ReplayDecoder<R> {
             }
             (Compression::Zlib, Encoding::Raw) => {
                 use flate2::bufread::ZlibDecoder;
-                let mut decoder = ZlibDecoder::new(rply);
+                if uc_ue_size != uc_enc_size {
+                    return Err(ReplayError::CheckpointInvalidSizes(
+                        uc_ue_size,
+                        uc_enc_size,
+                        comp_enc_size,
+                    ));
+                }
+                rply.read_exact(&mut self.compressed_checkpoint)?;
+                let mut decoder =
+                    ZlibDecoder::new(std::io::Cursor::new(&mut self.compressed_checkpoint));
                 std::io::copy(
                     &mut decoder,
                     &mut std::io::Cursor::new(checkpoint_bytes.as_mut_slice()),
@@ -422,7 +449,9 @@ impl<R: std::io::BufRead> ReplayDecoder<R> {
             }
             (Compression::Zlib, Encoding::Statestream) => {
                 use flate2::bufread::ZlibDecoder;
-                let mut decoder = ZlibDecoder::new(rply);
+                rply.read_exact(&mut self.compressed_checkpoint)?;
+                let mut decoder =
+                    ZlibDecoder::new(std::io::Cursor::new(&mut self.compressed_checkpoint));
                 let mut ss_decoder =
                     statestream::Decoder::new(&mut decoder, &mut self.ss_state, uc_ue_size);
                 std::io::copy(
@@ -431,16 +460,27 @@ impl<R: std::io::BufRead> ReplayDecoder<R> {
                 )?;
             }
             (Compression::Zstd, Encoding::Raw) => {
-                use zstd::Decoder;
-                let mut decoder = Decoder::with_buffer(rply)?.single_frame();
+                if uc_ue_size != uc_enc_size {
+                    return Err(ReplayError::CheckpointInvalidSizes(
+                        uc_ue_size,
+                        uc_enc_size,
+                        comp_enc_size,
+                    ));
+                }
+                rply.read_exact(&mut self.compressed_checkpoint)?;
+                let mut decoder = zstd::Decoder::with_buffer(std::io::Cursor::new(
+                    &mut self.compressed_checkpoint,
+                ))?;
                 std::io::copy(
                     &mut decoder,
                     &mut std::io::Cursor::new(checkpoint_bytes.as_mut_slice()),
                 )?;
             }
             (Compression::Zstd, Encoding::Statestream) => {
-                use zstd::Decoder;
-                let mut decoder = Decoder::with_buffer(rply)?.single_frame();
+                rply.read_exact(&mut self.compressed_checkpoint)?;
+                let mut decoder = zstd::Decoder::with_buffer(std::io::Cursor::new(
+                    &mut self.compressed_checkpoint,
+                ))?;
                 let mut ss_decoder =
                     statestream::Decoder::new(&mut decoder, &mut self.ss_state, uc_ue_size);
                 std::io::copy(
@@ -853,9 +893,17 @@ impl Frame {
         let mut output = String::new();
         for i in 0..self.input_events.len() {
             let evt = &self.input_events[i];
-            write!(output, "{:03}:{:016b}", evt.id, evt.val).unwrap();
-            if i + 1 < self.input_events.len() {
-                write!(output, "--").unwrap();
+            write!(output, "{:03}:{:03}:{:016b}--", evt.device, evt.id, evt.val).unwrap();
+        }
+        if !self.key_events.is_empty() {
+            for i in 0..self.key_events.len() {
+                let key = &self.key_events[i];
+                write!(
+                    output,
+                    "{:03}:{:03}:{:03}:{:03}--",
+                    key.down, key.code, key.chr, key.modf
+                )
+                .unwrap();
             }
         }
         output
